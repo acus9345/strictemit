@@ -47,6 +47,7 @@ export interface WaitOptions<A extends readonly unknown[]> {
 interface Entry {
   fn: (...args: never[]) => unknown;
   once: boolean;
+  fired: boolean;
   cleanup: (() => void) | undefined;
 }
 
@@ -89,13 +90,15 @@ export class Emitter<Events extends object = Record<string, unknown[]>> {
     const own = this.#listeners.get(event);
     const any = this.#listeners.get(ANY);
     if (!own?.length && !any?.length) return false;
-    // Snapshot, so listeners added or removed during the emit don't change this round.
-    for (const entry of own ? [...own] : []) {
-      if (entry.once) this.#removeEntry(event, entry);
+    // Snapshot both lists up front, so listeners added or removed during the emit don't change this round.
+    const ownSnapshot = own ? [...own] : [];
+    const anySnapshot = any ? [...any] : [];
+    for (const entry of ownSnapshot) {
+      if (!this.#claim(event, entry)) continue;
       (entry.fn as (...a: unknown[]) => unknown)(...args);
     }
-    for (const entry of any ? [...any] : []) {
-      if (entry.once) this.#removeEntry(ANY, entry);
+    for (const entry of anySnapshot) {
+      if (!this.#claim(ANY, entry)) continue;
       (entry.fn as (...a: unknown[]) => unknown)(event, ...args);
     }
     return true;
@@ -109,13 +112,15 @@ export class Emitter<Events extends object = Record<string, unknown[]>> {
     const own = this.#listeners.get(event);
     const any = this.#listeners.get(ANY);
     if (!own?.length && !any?.length) return false;
-    const calls: unknown[] = [];
-    for (const entry of own ? [...own] : []) {
-      if (entry.once) this.#removeEntry(event, entry);
+    const ownSnapshot = own ? [...own] : [];
+    const anySnapshot = any ? [...any] : [];
+    const calls: Promise<unknown>[] = [];
+    for (const entry of ownSnapshot) {
+      if (!this.#claim(event, entry)) continue;
       calls.push(Promise.resolve().then(() => (entry.fn as (...a: unknown[]) => unknown)(...args)));
     }
-    for (const entry of any ? [...any] : []) {
-      if (entry.once) this.#removeEntry(ANY, entry);
+    for (const entry of anySnapshot) {
+      if (!this.#claim(ANY, entry)) continue;
       calls.push(Promise.resolve().then(() => (entry.fn as (...a: unknown[]) => unknown)(event, ...args)));
     }
     await Promise.all(calls);
@@ -134,7 +139,17 @@ export class Emitter<Events extends object = Record<string, unknown[]>> {
         signal?.removeEventListener("abort", onAbort);
       };
       const off = this.on(event, ((...args: EventArgs<Events[K]>) => {
-        if (filter && !filter(...args)) return;
+        if (filter) {
+          let match: boolean;
+          try {
+            match = filter(...args);
+          } catch (error) {
+            done();
+            reject(error);
+            return;
+          }
+          if (!match) return;
+        }
         done();
         resolve(args);
       }) as Listener<Events, K>);
@@ -160,25 +175,28 @@ export class Emitter<Events extends object = Record<string, unknown[]>> {
    */
   events<K extends keyof Events>(event: K, options: { signal?: AbortSignal } = {}): AsyncIterableIterator<EventArgs<Events[K]>> {
     const buffer: EventArgs<Events[K]>[] = [];
-    let wake: (() => void) | undefined;
-    let finished = false;
+    const waiters: ((result: IteratorResult<EventArgs<Events[K]>>) => void)[] = [];
+    let finished = Boolean(options.signal?.aborted);
     const finish = () => {
+      if (finished) return;
       finished = true;
       off();
-      wake?.();
+      options.signal?.removeEventListener("abort", finish);
+      while (waiters.length > 0) waiters.shift()!({ value: undefined, done: true });
     };
-    const off = this.on(event, ((...args: EventArgs<Events[K]>) => {
-      buffer.push(args);
-      wake?.();
-    }) as Listener<Events, K>, options.signal ? { signal: options.signal } : {});
-    options.signal?.addEventListener("abort", finish, { once: true });
-    if (options.signal?.aborted) finish();
+    const off = finished
+      ? () => {}
+      : this.on(event, ((...args: EventArgs<Events[K]>) => {
+          const waiter = waiters.shift();
+          if (waiter) waiter({ value: args, done: false });
+          else buffer.push(args);
+        }) as Listener<Events, K>);
+    if (!finished) options.signal?.addEventListener("abort", finish, { once: true });
     const iterator: AsyncIterableIterator<EventArgs<Events[K]>> = {
       next: async () => {
-        while (buffer.length === 0 && !finished) await new Promise<void>((r) => (wake = r));
-        wake = undefined;
         if (buffer.length > 0) return { value: buffer.shift()!, done: false };
-        return { value: undefined, done: true };
+        if (finished) return { value: undefined, done: true };
+        return new Promise((resolve) => waiters.push(resolve));
       },
       return: async () => {
         finish();
@@ -217,7 +235,7 @@ export class Emitter<Events extends object = Record<string, unknown[]>> {
   #add(key: PropertyKey, fn: Entry["fn"], options: ListenOptions): () => void {
     if (typeof fn !== "function") throw new TypeError(`The listener for "${String(key)}" must be a function.`);
     const { signal } = options;
-    const entry: Entry = { fn, once: options.once === true, cleanup: undefined };
+    const entry: Entry = { fn, once: options.once === true, fired: false, cleanup: undefined };
     if (signal?.aborted) return () => {};
     if (signal) {
       const onAbort = () => this.#removeEntry(key, entry);
@@ -241,6 +259,14 @@ export class Emitter<Events extends object = Record<string, unknown[]>> {
         return;
       }
     }
+  }
+
+  #claim(key: PropertyKey, entry: Entry): boolean {
+    if (!entry.once) return true;
+    if (entry.fired) return false;
+    entry.fired = true;
+    this.#removeEntry(key, entry);
+    return true;
   }
 
   #removeEntry(key: PropertyKey, entry: Entry): void {

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { describe, it } from "node:test";
 import { createEmitter, Emitter, type EventArgs } from "../dist/index.js";
 
@@ -60,18 +61,25 @@ describe("Emitter", () => {
     assert.deepEqual(seen, [["message", "x", "y"], ["close"]]);
   });
 
-  it("snapshots listeners during emit", () => {
+  it("snapshots own and wildcard listeners during emit", () => {
     const e = new Emitter<{ tick: [] }>();
     const calls: string[] = [];
+    const second = () => calls.push("second");
+    const wild = () => calls.push("wild");
     e.on("tick", () => {
       calls.push("first");
       e.on("tick", () => calls.push("added"));
       e.off("tick", second);
+      e.onAny(() => calls.push("added-wild"));
+      e.offAny(wild);
     });
-    const second = () => calls.push("second");
     e.on("tick", second);
+    e.onAny(wild);
     e.emit("tick");
-    assert.deepEqual(calls, ["first", "second"]);
+    assert.deepEqual(calls, ["first", "second", "wild"]);
+    calls.length = 0;
+    e.emit("tick");
+    assert.deepEqual(calls, ["first", "added", "added-wild"]);
   });
 
   it("waitFor resolves with the arguments, honours filter, timeout and signal", async () => {
@@ -131,6 +139,94 @@ describe("Emitter", () => {
     });
     assert.throws(() => e.emit("x"), /boom/);
     assert.throws(() => e.on("x", "nope" as never), /must be a function/);
+  });
+
+  it("waitFor rejects and cleans up if filter throws or signal is already aborted", async () => {
+    const e = new Emitter<Events>();
+    const ac = new AbortController();
+    const seen: string[] = [];
+    const waiting = e.waitFor("message", {
+      filter: () => {
+        throw new Error("bad filter");
+      },
+      timeout: 5000,
+      signal: ac.signal,
+    });
+    e.on("message", (text) => seen.push(text));
+    assert.equal(e.emit("message", "hi", "ada"), true);
+    await assert.rejects(waiting, /bad filter/);
+    assert.deepEqual(seen, ["hi"]);
+    assert.equal(e.listenerCount("message"), 1);
+    assert.equal(getEventListeners(ac.signal, "abort").length, 0);
+
+    await assert.rejects(e.waitFor("close", { signal: AbortSignal.abort(new Error("already")) }), /already/);
+    assert.equal(e.listenerCount("close"), 0);
+  });
+
+  it("events() cleans up abort listeners, handles already-aborted signals, and supports concurrent next()", async () => {
+    const e = new Emitter<Events>();
+    const ac = new AbortController();
+    const it1 = e.events("count", { signal: ac.signal });
+    const p1 = it1.next();
+    const p2 = it1.next();
+    e.emit("count", 10);
+    e.emit("count", 20);
+    assert.deepEqual(await Promise.all([p1, p2]), [
+      { value: [10], done: false },
+      { value: [20], done: false },
+    ]);
+    await it1.return?.();
+    assert.equal(e.listenerCount("count"), 0);
+    assert.equal(getEventListeners(ac.signal, "abort").length, 0);
+
+    const abortedIt = e.events("count", { signal: AbortSignal.abort() });
+    assert.deepEqual(await abortedIt.next(), { value: undefined, done: true });
+    assert.equal(e.listenerCount("count"), 0);
+
+    const ac2 = new AbortController();
+    const it2 = e.events("count", { signal: ac2.signal });
+    const pending = it2.next();
+    ac2.abort();
+    assert.deepEqual(await pending, { value: undefined, done: true });
+    assert.equal(e.listenerCount("count"), 0);
+  });
+
+  it("supports onAny once and offAny", () => {
+    const e = new Emitter<Events>();
+    const seen: unknown[][] = [];
+    const wild = (...args: unknown[]) => seen.push(args);
+    e.onAny(wild, { once: true });
+    e.emit("count", 1);
+    e.emit("count", 2);
+    assert.deepEqual(seen, [["count", 1]]);
+    e.onAny(wild);
+    e.onAny(wild);
+    e.offAny(wild);
+    assert.equal(e.listenerCount(), 1);
+    e.offAny();
+    assert.equal(e.listenerCount(), 0);
+  });
+
+  it("does not invoke a once wildcard listener twice on nested emit", async () => {
+    const e = new Emitter<{ outer: []; inner: [] }>();
+    const seen: string[] = [];
+    e.on("outer", () => e.emit("inner"));
+    e.onAny((event) => seen.push(event), { once: true });
+    e.emit("outer");
+    assert.deepEqual(seen, ["inner"]);
+    assert.equal(e.listenerCount(), 1);
+
+    const asyncSeen: string[] = [];
+    let nested: Promise<boolean> | undefined;
+    const e2 = new Emitter<{ outer: []; inner: [] }>();
+    e2.on("outer", () => {
+      nested = e2.emitAsync("inner");
+    });
+    e2.onAny((event) => asyncSeen.push(event), { once: true });
+    e2.emit("outer");
+    await nested;
+    assert.deepEqual(asyncSeen, ["inner"]);
+    assert.equal(e2.listenerCount(), 1);
   });
 
   it("supports symbol keys and reports event names", () => {
