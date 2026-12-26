@@ -47,8 +47,13 @@ export interface WaitOptions<A extends readonly unknown[]> {
 interface Entry {
   fn: (...args: never[]) => unknown;
   once: boolean;
+  /** A `once` listener that already ran. An emit inside another emit may still hold it in its snapshot. */
+  done: boolean;
   cleanup: (() => void) | undefined;
 }
+
+/** Longest delay `setTimeout` accepts; longer ones fire at once. */
+const MAX_TIMEOUT = 2 ** 31 - 1;
 
 const ANY: unique symbol = Symbol("any");
 
@@ -86,18 +91,12 @@ export class Emitter<Events extends object = Record<string, unknown[]>> {
    * Returns `true` if anything was listening. A listener that throws stops the emit and the error propagates.
    */
   emit<K extends keyof Events>(event: K, ...args: EventArgs<Events[K]>): boolean {
-    const own = this.#listeners.get(event);
-    const any = this.#listeners.get(ANY);
-    if (!own?.length && !any?.length) return false;
     // Snapshot, so listeners added or removed during the emit don't change this round.
-    for (const entry of own ? [...own] : []) {
-      if (entry.once) this.#removeEntry(event, entry);
-      (entry.fn as (...a: unknown[]) => unknown)(...args);
-    }
-    for (const entry of any ? [...any] : []) {
-      if (entry.once) this.#removeEntry(ANY, entry);
-      (entry.fn as (...a: unknown[]) => unknown)(event, ...args);
-    }
+    const own = [...(this.#listeners.get(event) ?? [])];
+    const any = [...(this.#listeners.get(ANY) ?? [])];
+    if (own.length === 0 && any.length === 0) return false;
+    for (const entry of own) if (this.#take(event, entry)) (entry.fn as (...a: unknown[]) => unknown)(...args);
+    for (const entry of any) if (this.#take(ANY, entry)) (entry.fn as (...a: unknown[]) => unknown)(event, ...args);
     return true;
   }
 
@@ -106,17 +105,15 @@ export class Emitter<Events extends object = Record<string, unknown[]>> {
    * throws or rejects. Returns `true` if anything was listening.
    */
   async emitAsync<K extends keyof Events>(event: K, ...args: EventArgs<Events[K]>): Promise<boolean> {
-    const own = this.#listeners.get(event);
-    const any = this.#listeners.get(ANY);
-    if (!own?.length && !any?.length) return false;
+    const own = [...(this.#listeners.get(event) ?? [])];
+    const any = [...(this.#listeners.get(ANY) ?? [])];
+    if (own.length === 0 && any.length === 0) return false;
     const calls: unknown[] = [];
-    for (const entry of own ? [...own] : []) {
-      if (entry.once) this.#removeEntry(event, entry);
-      calls.push(Promise.resolve().then(() => (entry.fn as (...a: unknown[]) => unknown)(...args)));
+    for (const entry of own) {
+      if (this.#take(event, entry)) calls.push(Promise.resolve().then(() => (entry.fn as (...a: unknown[]) => unknown)(...args)));
     }
-    for (const entry of any ? [...any] : []) {
-      if (entry.once) this.#removeEntry(ANY, entry);
-      calls.push(Promise.resolve().then(() => (entry.fn as (...a: unknown[]) => unknown)(event, ...args)));
+    for (const entry of any) {
+      if (this.#take(ANY, entry)) calls.push(Promise.resolve().then(() => (entry.fn as (...a: unknown[]) => unknown)(event, ...args)));
     }
     await Promise.all(calls);
     return true;
@@ -144,12 +141,16 @@ export class Emitter<Events extends object = Record<string, unknown[]>> {
       };
       signal?.addEventListener("abort", onAbort, { once: true });
       if (timeout !== undefined) {
-        timer = setTimeout(() => {
-          done();
-          const error = new Error(`Timed out after ${timeout} ms waiting for "${String(event)}".`);
-          error.name = "TimeoutError";
-          reject(error);
-        }, timeout);
+        const wait = (left: number) => {
+          timer = setTimeout(() => {
+            if (left > MAX_TIMEOUT) return wait(left - MAX_TIMEOUT);
+            done();
+            const error = new Error(`Timed out after ${timeout} ms waiting for "${String(event)}".`);
+            error.name = "TimeoutError";
+            reject(error);
+          }, Math.min(left, MAX_TIMEOUT));
+        };
+        wait(timeout);
       }
     });
   }
@@ -160,25 +161,27 @@ export class Emitter<Events extends object = Record<string, unknown[]>> {
    */
   events<K extends keyof Events>(event: K, options: { signal?: AbortSignal } = {}): AsyncIterableIterator<EventArgs<Events[K]>> {
     const buffer: EventArgs<Events[K]>[] = [];
-    let wake: (() => void) | undefined;
+    // Calls of next() that wait for an emission, oldest first.
+    const waiting: ((result: IteratorResult<EventArgs<Events[K]>>) => void)[] = [];
     let finished = false;
     const finish = () => {
       finished = true;
       off();
-      wake?.();
+      options.signal?.removeEventListener("abort", finish);
+      for (const resolve of waiting.splice(0)) resolve({ value: undefined, done: true });
     };
     const off = this.on(event, ((...args: EventArgs<Events[K]>) => {
-      buffer.push(args);
-      wake?.();
+      const resolve = waiting.shift();
+      if (resolve) resolve({ value: args, done: false });
+      else buffer.push(args);
     }) as Listener<Events, K>, options.signal ? { signal: options.signal } : {});
     options.signal?.addEventListener("abort", finish, { once: true });
     if (options.signal?.aborted) finish();
     const iterator: AsyncIterableIterator<EventArgs<Events[K]>> = {
       next: async () => {
-        while (buffer.length === 0 && !finished) await new Promise<void>((r) => (wake = r));
-        wake = undefined;
         if (buffer.length > 0) return { value: buffer.shift()!, done: false };
-        return { value: undefined, done: true };
+        if (finished) return { value: undefined, done: true };
+        return new Promise((resolve) => waiting.push(resolve));
       },
       return: async () => {
         finish();
@@ -217,7 +220,7 @@ export class Emitter<Events extends object = Record<string, unknown[]>> {
   #add(key: PropertyKey, fn: Entry["fn"], options: ListenOptions): () => void {
     if (typeof fn !== "function") throw new TypeError(`The listener for "${String(key)}" must be a function.`);
     const { signal } = options;
-    const entry: Entry = { fn, once: options.once === true, cleanup: undefined };
+    const entry: Entry = { fn, once: options.once === true, done: false, cleanup: undefined };
     if (signal?.aborted) return () => {};
     if (signal) {
       const onAbort = () => this.#removeEntry(key, entry);
@@ -241,6 +244,15 @@ export class Emitter<Events extends object = Record<string, unknown[]>> {
         return;
       }
     }
+  }
+
+  /** Whether to call a listener now. A `once` listener is removed, and never called twice. */
+  #take(key: PropertyKey, entry: Entry): boolean {
+    if (!entry.once) return true;
+    if (entry.done) return false;
+    entry.done = true;
+    this.#removeEntry(key, entry);
+    return true;
   }
 
   #removeEntry(key: PropertyKey, entry: Entry): void {

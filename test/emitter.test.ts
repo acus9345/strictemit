@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { describe, it } from "node:test";
 import { createEmitter, Emitter, type EventArgs } from "../dist/index.js";
 
@@ -72,6 +73,61 @@ describe("Emitter", () => {
     e.on("tick", second);
     e.emit("tick");
     assert.deepEqual(calls, ["first", "second"]);
+  });
+
+  it("snapshots wildcard listeners before the event's own listeners run", () => {
+    const e = new Emitter<{ tick: [] }>();
+    const calls: string[] = [];
+    const removed = () => calls.push("removed");
+    e.onAny(removed);
+    e.on("tick", () => {
+      e.offAny(removed);
+      e.onAny(() => calls.push("added"));
+    });
+    e.emit("tick");
+    assert.deepEqual(calls, ["removed"]);
+    e.emit("tick");
+    assert.deepEqual(calls, ["removed", "added"]);
+  });
+
+  it("calls a once listener once when a listener emits the event again", () => {
+    const e = new Emitter<{ tick: [] }>();
+    const calls: string[] = [];
+    let nested = false;
+    e.on("tick", () => {
+      if (nested) return;
+      nested = true;
+      e.emit("tick");
+    });
+    e.once("tick", () => calls.push("once"));
+    e.onAny(() => calls.push("any once"), { once: true });
+    e.emit("tick");
+    assert.deepEqual(calls, ["once", "any once"]);
+  });
+
+  it("waitFor doesn't time out early with a very long or infinite timeout", async () => {
+    const e = new Emitter<Events>();
+    for (const timeout of [Infinity, 2 ** 31]) {
+      const waiting = e.waitFor("count", { timeout });
+      setTimeout(() => e.emit("count", 1), 30);
+      assert.deepEqual(await waiting, [1]);
+    }
+  });
+
+  it("events() answers every waiting next() and leaves nothing on the signal", async () => {
+    const e = new Emitter<Events>();
+    const { signal } = new AbortController();
+    const it = e.events("count", { signal });
+    const both = Promise.all([it.next(), it.next()]);
+    e.emit("count", 1);
+    e.emit("count", 2);
+    const late = Promise.all([it.next(), it.next()]);
+    const giveUp = new Promise((r) => setTimeout(r, 100, "still waiting"));
+    assert.deepEqual(await Promise.race([both, giveUp]), [{ value: [1], done: false }, { value: [2], done: false }]);
+    await it.return!();
+    const end = { value: undefined, done: true };
+    assert.deepEqual(await Promise.race([late, giveUp]), [end, end]);
+    assert.equal(getEventListeners(signal, "abort").length, 0);
   });
 
   it("waitFor resolves with the arguments, honours filter, timeout and signal", async () => {

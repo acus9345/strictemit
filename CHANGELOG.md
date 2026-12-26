@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- A `once` listener runs once even when another listener emits the same event again during the emit.
+- `onAny` listeners added or removed by an event's own listeners take effect from the next emit, as documented.
+- `waitFor` with a `timeout` of `Infinity` or more than 24.8 days no longer rejects at once.
+- `events()`: when `next()` is called several times without waiting, every call gets an answer, in order. Only the last one did.
+- `events()` removes its abort listener from the signal when the loop ends.
+
 ## [0.1.0] - 2026-10-18
 
 ### Added
