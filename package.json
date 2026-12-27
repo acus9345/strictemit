@@ -1,6 +1,6 @@
 {
   "name": "strictemit",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Tiny, fully typed event emitter. Typed events and arguments, once, wildcard listeners, AbortSignal, waitFor() promises and async iteration. Zero dependencies, works everywhere.",
   "keywords": [
     "event-emitter",
